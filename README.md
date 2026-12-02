@@ -59,9 +59,13 @@ MLOps-DBD/
 │       └── visualize.py       # Plot forecast vs aktual periode test (dipakai train_model)
 ├── docker/
 │   ├── mlflow/Dockerfile      # Image MLflow tracking server (+ driver PostgreSQL)
+│   ├── nginx/serving-lb.conf  # Load balancer round-robin ke replika model-serving (LK-10)
+│   ├── build_serving_image.sh # `mlflow models build-docker` dari model Production (LK-10)
+│   ├── load_test.sh           # Uji beban paralel ke load balancer (LK-10)
+│   ├── mlflow_request.json    # Contoh body POST /invocations (format MLflow)
 │   └── sample_request.json    # Contoh body POST /predict
 ├── Dockerfile                 # Image model (dipakai service api & model-registrar)
-├── docker-compose.yml         # Orkestrasi: postgres, mlflow-server, model-registrar, api
+├── docker-compose.yml         # Orkestrasi: postgres, mlflow-server, model-registrar, api, model-serving x3, serving-lb
 ├── requirements-serve.txt     # Dependency ramping untuk image Docker
 ├── .env.example               # Override port & kredensial Postgres untuk docker compose
 ├── dvc.yaml                   # Pipeline DVC: validate -> preprocess -> features -> train
@@ -377,6 +381,91 @@ docker compose exec api python -c "import urllib.request; print(urllib.request.u
 docker compose down        # hentikan container, registry & artefak tetap tersimpan di volume
 docker compose down -v     # hapus juga volume (registry kosong lagi, model dilatih ulang saat up)
 ```
+
+## Model Serving dengan MLflow & Horizontal Scaling
+
+Selain API FastAPI di atas, model Production juga dilayani langsung oleh MLflow Models, lalu diperbanyak menjadi beberapa replika di belakang satu load balancer.
+
+```
+                         ┌─> model-serving-1 ─┐
+client ──> serving-lb ───┼─> model-serving-2 ─┼──  image hasil `mlflow models build-docker`
+          (nginx :8090)  └─> model-serving-3 ─┘    (model Production ter-bake di dalam image)
+```
+
+| Service | Image | Port host | Peran |
+|---|---|---|---|
+| `model-serving` | `dbd-forecaster-serving:v1` (dibuat `mlflow models build-docker`) | - (hanya `expose: 8080`) | REST API scoring MLflow (`/ping`, `/version`, `/invocations`). `deploy.replicas: 3`, 1 worker per replika |
+| `serving-lb` | `nginx:1.27-alpine` | `8090` | Round-robin ke semua replika lewat DNS internal Docker. Header `X-Served-By` menunjukkan replika yang menjawab |
+
+Replika tidak membuka port ke host karena beberapa container tidak bisa memakai satu port host yang sama. Semua request masuk lewat `serving-lb`.
+
+### 1. Serving lokal (tanpa Docker)
+
+Model diambil dari registry MLflow di compose (`docker compose up -d` dulu supaya `mlflow-server` jalan):
+
+```bash
+export MLFLOW_TRACKING_URI=http://localhost:5000
+mlflow models serve -m "models:/dbd-forecaster/Production" --env-manager local -p 5001
+
+curl localhost:5001/ping
+curl -X POST localhost:5001/invocations -H "Content-Type: application/json" \
+     -d @docker/mlflow_request.json
+# {"predictions": [7.909840063125064]}
+```
+
+### 2. Bangun image model
+
+```bash
+./docker/build_serving_image.sh          # = mlflow models build-docker -m models:/dbd-forecaster/Production -n dbd-forecaster-serving:v1
+```
+
+Image ini berisi model, jadi replika tidak butuh `mlflow-server` saat berjalan. Setelah mem-promote versi baru, bangun image dengan tag baru (`./docker/build_serving_image.sh v2`), set `SERVING_IMAGE=dbd-forecaster-serving:v2` di `.env`, lalu `docker compose up -d`.
+
+### 3. Jalankan 3 replika dan akses endpoint
+
+```bash
+docker compose up -d
+docker compose ps model-serving               # 3 container Up (healthy)
+
+curl -i -X POST localhost:8090/invocations \
+     -H "Content-Type: application/json" \
+     -d @docker/mlflow_request.json            # lihat header X-Served-By
+```
+
+Endpoint yang tersedia lewat `http://localhost:8090`:
+
+| Method | Path | Fungsi |
+|---|---|---|
+| GET | `/ping` | Health check replika |
+| GET | `/version` | Versi MLflow di image |
+| POST | `/invocations` | Prediksi. Body `{"dataframe_records": [{...27 fitur...}]}` (atau `dataframe_split`, `instances`, `inputs`) |
+| GET | `/lb-health` | Health check nginx |
+
+### 4. Menambah / mengurangi replika secara dinamis
+
+Jumlah default diatur oleh `deploy.replicas` (bisa diganti lewat `SERVING_REPLICAS` di `.env`). Untuk mengubahnya saat sistem berjalan:
+
+```bash
+docker compose up -d --scale model-serving=5   # tambah jadi 5 replika
+docker compose up -d --scale model-serving=1   # kurangi jadi 1
+docker compose up -d                           # kembali ke nilai deploy.replicas (3)
+```
+
+Nginx me-resolve ulang nama `model-serving` setiap 5 detik, jadi replika baru langsung ikut menerima request tanpa restart `serving-lb`.
+
+### 5. Uji beban
+
+```bash
+./docker/load_test.sh 600 30                   # 600 request, 30 paralel
+```
+
+Hasil di laptop pengembang (600 request, 30 paralel, 1 worker per replika):
+
+| Replika | Throughput | Pembagian request | Error |
+|---|---|---|---|
+| 1 | 60.8 req/s | 600 | 0 |
+| 3 | 133.1 - 152.3 req/s | ±200 per replika | 0 |
+| 5 | 202.1 req/s | 98 - 140 per replika | 0 |
 
 ## Strategi Branching (GitHub Flow)
 
