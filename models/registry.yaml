@@ -1,0 +1,15 @@
+model_name: dbd-forecaster
+version: 2
+stage: Production
+model_uri: models:/dbd-forecaster/Production
+mlflow_run_id: be1d303372c4497da7018db2491c2718
+trained_until: '2026-10-21'
+data:
+  path: data/raw/dataset.csv
+  md5: dc40a7f368e52335484792dd525aaf4c
+git_commit: e7a8d939e63a8648787a59b150bff48d603fb138
+metrics:
+  cv_model_mae: 3.136
+  cv_baseline_mae: 2.987
+  test_mae: 3.992
+  skill_vs_baseline_mae: 0.083

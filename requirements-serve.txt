@@ -1,0 +1,18 @@
+# Dependency image Docker (service `api` dan `model-registrar` di docker-compose.yml).
+# Versi library ML sama dengan requirements.txt supaya model yang di-unpickle
+# di container identik dengan yang dilatih di CI. Tool dev (jupyter, ruff,
+# pytest, dvc) sengaja tidak ikut agar image tetap kecil.
+numpy==1.26.4
+pandas==2.2.2
+scikit-learn==1.5.1
+scipy==1.13.1
+matplotlib==3.9.0
+pyparsing==3.2.5
+pyyaml==6.0.1
+joblib==1.4.2
+requests==2.32.3
+mlflow-skinny==3.17.0
+
+# --- Serving ---
+fastapi==0.165.0
+uvicorn==0.54.0

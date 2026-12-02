@@ -23,7 +23,7 @@ jobs:
     name: Lint & Unit Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-env
 
       - name: Lint (ruff)
@@ -31,6 +31,22 @@ jobs:
 
       - name: Unit test (pytest)
         run: python -m pytest -q
+
+      # dvc.lock yang di-commit harus menunjuk artefak yang sudah ada di remote,
+      # kalau tidak `dvc pull` di job data/train gagal. Di runner cache kosong:
+      # "deleted" = hanya ada di remote (aman), "missing" = tidak ada di mana pun.
+      - uses: ./.github/actions/setup-dvc
+        with:
+          token: ${{ secrets.DAGSHUB_TOKEN }}
+
+      - name: Cek artefak DVC sudah di-push
+        run: |
+          dvc status -c --json dvc.yaml data/raw/dataset.csv.dvc | python -c "
+          import json, sys
+          missing = [p for p, s in json.load(sys.stdin).items() if s == 'missing']
+          if missing:
+              sys.exit('Belum di-dvc push: ' + ', '.join(missing))
+          print('Semua artefak DVC ada di remote.')"
 
   # CT: tambah data terbaru ke dataset kumulatif -> validasi (gate) -> cek drift.
   data:
@@ -52,7 +68,7 @@ jobs:
       retrain: ${{ steps.drift.outputs.retrain }}
       sha: ${{ steps.version.outputs.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-env
@@ -97,7 +113,7 @@ jobs:
 
       - name: Upload validation report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: validation-report
           path: data/validation/*.json
@@ -127,7 +143,7 @@ jobs:
         || github.event.schedule == '17 3 * * 1' && 'jadwal mingguan'
         || 'drift terdeteksi' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.data.outputs.sha }}
           fetch-depth: 0
@@ -163,7 +179,7 @@ jobs:
           git push origin HEAD:${{ github.ref_name }}
 
       - name: Upload trained model
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: trained-model
           path: models/*
