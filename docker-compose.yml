@@ -1,10 +1,12 @@
-# Orkestrasi layanan ML dbd-forecaster (LK-09, scaling serving LK-10).
+# Orkestrasi layanan ML dbd-forecaster (LK-09, scaling serving LK-10, monitoring LK-11).
 #
 #   postgres ──> mlflow-server ──> model-registrar ──> api
 #   (metadata)   (tracking +       (sekali jalan:      (FastAPI, menarik model
 #                 registry)         train + promote)    Production dari registry)
 #
 #   model-serving x3 (image `mlflow models build-docker`) <── serving-lb (nginx :8090)
+#
+#   prometheus (:9090) ── scrape /metrics tiap replika + cadvisor ──> grafana (:3000)
 #
 # Jalankan:  dvc pull && docker compose up -d --build
 # Nilai default bisa diganti lewat file .env (lihat .env.example).
@@ -100,13 +102,19 @@ services:
   # Image dibuat oleh `mlflow models build-docker` (docker/build_serving_image.sh),
   # bukan oleh compose, jadi model Production sudah ada di dalam image dan
   # replika tidak bergantung pada mlflow-server saat berjalan.
+  # LK-11: image di atas dibungkus docker/model-serving/Dockerfile supaya tiap
+  # replika membuka GET /metrics (latensi, request, skor prediksi, fitur input).
   model-serving:
-    image: ${SERVING_IMAGE:-dbd-forecaster-serving:v1}
-    pull_policy: never        # image lokal, jangan coba tarik dari Docker Hub
+    build:
+      context: ./docker/model-serving
+      args:
+        BASE_IMAGE: ${SERVING_IMAGE:-dbd-forecaster-serving:v1}
+    image: dbd-forecaster-serving-metrics:latest
     environment:
       MLFLOW_MODELS_WORKERS: "1"   # 1 worker per replika; skala lewat jumlah replika
     expose:
       - "8080"                # tanpa `ports`: 3 replika tidak bisa berbagi satu port host
+                              # /invocations lewat serving-lb, /metrics di-scrape Prometheus
     networks:
       - mlops-net
     deploy:
@@ -136,6 +144,65 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # --- LK-11: observability ------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "${PROMETHEUS_PORT:-9090}:9090"
+    networks:
+      - mlops-net
+    depends_on:
+      - model-serving
+      - cadvisor
+    restart: unless-stopped
+
+  # CPU/RAM per container. Butuh akses read-only ke cgroup dan data Docker host.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=5s
+      - --disable_metrics=disk,diskIO,network,tcp,udp,percpu,sched,process,hugetlb,referenced_memory,resctrl,cpu_topology
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks:
+      - mlops-net
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      # Dashboard bisa dilihat tanpa login (read-only); edit tetap butuh admin.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/dbd-model-serving.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "${GRAFANA_PORT:-3000}:3000"
+    networks:
+      - mlops-net
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
 networks:
   mlops-net:
     driver: bridge
@@ -143,3 +210,5 @@ networks:
 volumes:
   pgdata:
   mlartifacts:
+  prometheus-data:
+  grafana-data:
