@@ -52,8 +52,22 @@ MLOps-DBD/
 │   │   └── predict_model.py   # Forecast 7 hari ke depan dari data terbaru
 │   ├── monitoring/
 │   │   └── check_drift.py     # Putuskan retrain di luar jadwal: data drift, performance drift, umur model
+│   ├── serving/
+│   │   ├── app.py             # FastAPI inferensi: menarik model Production dari MLflow server
+│   │   └── bootstrap_model.py # Isi Model Registry MLflow lokal (train + promote) bila masih kosong
 │   └── visualization/
 │       └── visualize.py       # Plot forecast vs aktual periode test (dipakai train_model)
+├── docker/
+│   ├── mlflow/Dockerfile      # Image MLflow tracking server (+ driver PostgreSQL)
+│   ├── nginx/serving-lb.conf  # Load balancer round-robin ke replika model-serving (LK-10)
+│   ├── build_serving_image.sh # `mlflow models build-docker` dari model Production (LK-10)
+│   ├── load_test.sh           # Uji beban paralel ke load balancer (LK-10)
+│   ├── mlflow_request.json    # Contoh body POST /invocations (format MLflow)
+│   └── sample_request.json    # Contoh body POST /predict
+├── Dockerfile                 # Image model (dipakai service api & model-registrar)
+├── docker-compose.yml         # Orkestrasi: postgres, mlflow-server, model-registrar, api, model-serving x3, serving-lb
+├── requirements-serve.txt     # Dependency ramping untuk image Docker
+├── .env.example               # Override port & kredensial Postgres untuk docker compose
 ├── dvc.yaml                   # Pipeline DVC: validate -> preprocess -> features -> train
 ├── dvc.lock                   # Hash input/output tiap stage (dibuat `dvc repro`, di-commit ke git)
 ├── .gitignore
@@ -312,6 +326,146 @@ python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
+
+## Menjalankan Seluruh Sistem dengan Docker Compose
+
+Model, tracking server, dan database metadata dijalankan sebagai satu sistem lewat `docker-compose.yml`:
+
+```
+postgres ──> mlflow-server ──> model-registrar ──> api
+(metadata)   (tracking +        (sekali jalan:      (FastAPI, menarik model
+              Model Registry)    train + promote)    Production dari registry)
+```
+
+| Service | Image | Port host | Peran |
+|---|---|---|---|
+| `postgres` | `postgres:16-alpine` | - (internal) | Backend store MLflow (experiment, run, registry). Data di volume `pgdata` |
+| `mlflow-server` | `docker/mlflow/Dockerfile` | `5000` | Tracking server + Model Registry; artefak model disimpan di volume `mlartifacts` dan dilayani lewat proxy (`--serve-artifacts`) |
+| `model-registrar` | `Dockerfile` | - | Job sekali jalan (`src/serving/bootstrap_model.py`). Kalau registry belum punya versi Production: jalankan preprocess → features → train, lalu register + promote run terbaik (aturan sama dengan `src/models/registry.py`). Kalau sudah ada, langsung selesai |
+| `api` | `Dockerfile` | `8080` | FastAPI (`src/serving/app.py`). Saat start menarik `dbd-forecaster` versi Production dari `http://mlflow-server:5000`; model tidak di-bake ke image |
+
+- **Jaringan:** semua service berada di custom bridge network `mlops-net`, jadi saling memanggil dengan nama service (`http://mlflow-server:5000`, `postgres:5432`).
+- **Volume:** `pgdata` dan `mlartifacts` membuat registry dan file model tetap ada walaupun container dimatikan (`docker compose down`).
+- **Urutan start (`depends_on`):** `postgres` sehat → `mlflow-server` sehat → `model-registrar` selesai sukses → `api`.
+
+### Satu perintah untuk menjalankan semuanya
+
+Prasyarat: Docker + Docker Compose v2, dan dataset mentah sudah ada di `data/raw/dataset.csv` (`dvc pull`).
+
+```bash
+docker compose up -d --build
+```
+
+Start pertama butuh ±1 menit karena registrar melatih model; start berikutnya langsung memakai model yang sudah ada di registry. Port bisa diganti lewat file `.env` (salin dari `.env.example`) kalau `5000`/`8080` sudah terpakai.
+
+### Verifikasi
+
+```bash
+docker compose ps -a                         # 3 service Up (healthy), model-registrar Exited (0)
+docker compose logs api | grep "\[api\]"     # "... dimuat dari http://mlflow-server:5000"
+
+curl localhost:8080/model                    # versi, run_id, dan tracking_uri model yang dimuat
+curl -X POST localhost:8080/predict \
+     -H "Content-Type: application/json" \
+     -d @docker/sample_request.json          # prediksi rata-rata page_views 7 hari ke depan
+
+# Komunikasi antar container lewat nama service (DNS internal Docker)
+docker compose exec api python -c "import urllib.request; print(urllib.request.urlopen('http://mlflow-server:5000/health').read())"
+```
+
+- MLflow UI: http://localhost:5000 (experiment `dbd-training`, model `dbd-forecaster`)
+- Dokumentasi API (Swagger): http://localhost:8080/docs
+- Setelah mem-promote versi baru di registry, `curl -X POST localhost:8080/reload` membuat API menarik ulang model Production tanpa restart.
+
+```bash
+docker compose down        # hentikan container, registry & artefak tetap tersimpan di volume
+docker compose down -v     # hapus juga volume (registry kosong lagi, model dilatih ulang saat up)
+```
+
+## Model Serving dengan MLflow & Horizontal Scaling
+
+Selain API FastAPI di atas, model Production juga dilayani langsung oleh MLflow Models, lalu diperbanyak menjadi beberapa replika di belakang satu load balancer.
+
+```
+                         ┌─> model-serving-1 ─┐
+client ──> serving-lb ───┼─> model-serving-2 ─┼──  image hasil `mlflow models build-docker`
+          (nginx :8090)  └─> model-serving-3 ─┘    (model Production ter-bake di dalam image)
+```
+
+| Service | Image | Port host | Peran |
+|---|---|---|---|
+| `model-serving` | `dbd-forecaster-serving:v1` (dibuat `mlflow models build-docker`) | - (hanya `expose: 8080`) | REST API scoring MLflow (`/ping`, `/version`, `/invocations`). `deploy.replicas: 3`, 1 worker per replika |
+| `serving-lb` | `nginx:1.27-alpine` | `8090` | Round-robin ke semua replika lewat DNS internal Docker. Header `X-Served-By` menunjukkan replika yang menjawab |
+
+Replika tidak membuka port ke host karena beberapa container tidak bisa memakai satu port host yang sama. Semua request masuk lewat `serving-lb`.
+
+### 1. Serving lokal (tanpa Docker)
+
+Model diambil dari registry MLflow di compose (`docker compose up -d` dulu supaya `mlflow-server` jalan):
+
+```bash
+export MLFLOW_TRACKING_URI=http://localhost:5000
+mlflow models serve -m "models:/dbd-forecaster/Production" --env-manager local -p 5001
+
+curl localhost:5001/ping
+curl -X POST localhost:5001/invocations -H "Content-Type: application/json" \
+     -d @docker/mlflow_request.json
+# {"predictions": [7.909840063125064]}
+```
+
+### 2. Bangun image model
+
+```bash
+./docker/build_serving_image.sh          # = mlflow models build-docker -m models:/dbd-forecaster/Production -n dbd-forecaster-serving:v1
+```
+
+Image ini berisi model, jadi replika tidak butuh `mlflow-server` saat berjalan. Setelah mem-promote versi baru, bangun image dengan tag baru (`./docker/build_serving_image.sh v2`), set `SERVING_IMAGE=dbd-forecaster-serving:v2` di `.env`, lalu `docker compose up -d`.
+
+### 3. Jalankan 3 replika dan akses endpoint
+
+```bash
+docker compose up -d
+docker compose ps model-serving               # 3 container Up (healthy)
+
+curl -i -X POST localhost:8090/invocations \
+     -H "Content-Type: application/json" \
+     -d @docker/mlflow_request.json            # lihat header X-Served-By
+```
+
+Endpoint yang tersedia lewat `http://localhost:8090`:
+
+| Method | Path | Fungsi |
+|---|---|---|
+| GET | `/ping` | Health check replika |
+| GET | `/version` | Versi MLflow di image |
+| POST | `/invocations` | Prediksi. Body `{"dataframe_records": [{...27 fitur...}]}` (atau `dataframe_split`, `instances`, `inputs`) |
+| GET | `/lb-health` | Health check nginx |
+
+### 4. Menambah / mengurangi replika secara dinamis
+
+Jumlah default diatur oleh `deploy.replicas` (bisa diganti lewat `SERVING_REPLICAS` di `.env`). Untuk mengubahnya saat sistem berjalan:
+
+```bash
+docker compose up -d --scale model-serving=5   # tambah jadi 5 replika
+docker compose up -d --scale model-serving=1   # kurangi jadi 1
+docker compose up -d                           # kembali ke nilai deploy.replicas (3)
+```
+
+Nginx me-resolve ulang nama `model-serving` setiap 5 detik, jadi replika baru langsung ikut menerima request tanpa restart `serving-lb`.
+
+### 5. Uji beban
+
+```bash
+./docker/load_test.sh 600 30                   # 600 request, 30 paralel
+```
+
+Hasil di laptop pengembang (600 request, 30 paralel, 1 worker per replika):
+
+| Replika | Throughput | Pembagian request | Error |
+|---|---|---|---|
+| 1 | 60.8 req/s | 600 | 0 |
+| 3 | 133.1 - 152.3 req/s | ±200 per replika | 0 |
+| 5 | 202.1 req/s | 98 - 140 per replika | 0 |
 
 ## Strategi Branching (GitHub Flow)
 

@@ -59,6 +59,7 @@ models/*
 !models/.gitkeep
 # Metrik di-commit ke git (dvc.yaml: cache: false) supaya `dvc metrics diff` bisa membandingkan antar commit.
 !models/metrics.json
+!models/registry.yaml
 
 data/validation/*
 !data/validation/.gitkeep

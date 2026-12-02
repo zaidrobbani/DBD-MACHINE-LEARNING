@@ -1,0 +1,19 @@
+# Build context image hanya butuh config/, src/, dan requirements-serve.txt.
+# Data di-mount saat runtime, model ditarik dari MLflow server.
+.git
+.github
+.devcontainer
+.dvc
+.venv
+.pytest_cache
+.ruff_cache
+**/__pycache__
+data
+models
+notebooks
+tests
+mlruns
+*.log
+.env
+.env.*
+docker-compose.yml
