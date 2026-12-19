@@ -1,0 +1,46 @@
+{
+  "model": {
+    "name": "dbd-forecaster",
+    "version": 1,
+    "run_id": "1f4af056a8394160ac67224a901be2da",
+    "trained_until": "2026-10-21"
+  },
+  "reference": {
+    "start": "2026-07-24",
+    "end": "2026-10-21",
+    "rows": 90
+  },
+  "zscore_threshold": 3.0,
+  "features": {
+    "pv_today": {
+      "mean": 8.0556,
+      "std": 8.9786
+    },
+    "pv_mean_7": {
+      "mean": 8.0667,
+      "std": 3.8842
+    },
+    "precip_sum_7": {
+      "mean": 6.7844,
+      "std": 5.96
+    },
+    "temp_mean_7": {
+      "mean": 23.2619,
+      "std": 0.8508
+    },
+    "humidity_mean_7": {
+      "mean": 74.0841,
+      "std": 3.5845
+    }
+  },
+  "target": {
+    "mean": 8.0603,
+    "std": 3.8863
+  },
+  "offline_metrics": {
+    "test_mae": 3.9916,
+    "test_rmse": 4.831,
+    "baseline_mae": 4.3524,
+    "cv_model_mae": 3.136
+  }
+}

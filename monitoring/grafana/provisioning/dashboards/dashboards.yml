@@ -1,0 +1,10 @@
+# Muat semua dashboard JSON di /var/lib/grafana/dashboards (folder "DBD MLOps").
+apiVersion: 1
+providers:
+  - name: dbd-mlops
+    folder: DBD MLOps
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
