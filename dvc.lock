@@ -5,8 +5,8 @@ stages:
     deps:
     - path: data/raw/dataset.csv
       hash: md5
-      md5: 6a400609cb0222d4ec0fd6de5dbde441
-      size: 38046
+      md5: 510d867242ca4ff691fa183898b3986f
+      size: 38380
     - path: src/data/validate_dataset.py
       hash: md5
       md5: 890ec5fda043b12641ad114ddc80fdb3
@@ -40,8 +40,8 @@ stages:
     deps:
     - path: data/raw/dataset.csv
       hash: md5
-      md5: 6a400609cb0222d4ec0fd6de5dbde441
-      size: 38046
+      md5: 510d867242ca4ff691fa183898b3986f
+      size: 38380
     - path: src/data/preprocess.py
       hash: md5
       md5: a194e19d8f148d574b40be37f1bb194b
@@ -83,15 +83,15 @@ stages:
     outs:
     - path: data/interim/dataset_clean.csv
       hash: md5
-      md5: 6a400609cb0222d4ec0fd6de5dbde441
-      size: 38046
+      md5: 510d867242ca4ff691fa183898b3986f
+      size: 38380
   features:
     cmd: python -m src.features.build_features
     deps:
     - path: data/interim/dataset_clean.csv
       hash: md5
-      md5: 6a400609cb0222d4ec0fd6de5dbde441
-      size: 38046
+      md5: 510d867242ca4ff691fa183898b3986f
+      size: 38380
     - path: src/features/build_features.py
       hash: md5
       md5: 2b16e9404e02c380b62c43b13b3c1eb6
@@ -125,15 +125,15 @@ stages:
     outs:
     - path: data/processed/features.csv
       hash: md5
-      md5: 4bec2e741f6d246f8eef99aa80d43427
-      size: 253787
+      md5: 2d75063cc5a37af6ccc93a401191226e
+      size: 256048
   train:
     cmd: python -m src.models.train_model
     deps:
     - path: data/processed/features.csv
       hash: md5
-      md5: 4bec2e741f6d246f8eef99aa80d43427
-      size: 253787
+      md5: 2d75063cc5a37af6ccc93a401191226e
+      size: 256048
     - path: src/features/build_features.py
       hash: md5
       md5: 2b16e9404e02c380b62c43b13b3c1eb6
@@ -179,13 +179,13 @@ stages:
     outs:
     - path: models/forecast_test.png
       hash: md5
-      md5: 02269246712bdffc8d89764032b0707f
-      size: 90864
+      md5: 17a950c32f78bf9da66e239da514d30d
+      size: 90001
     - path: models/metrics.json
       hash: md5
-      md5: e7fa24c3fd376b151a6bedfd9d1d24be
-      size: 1718
+      md5: 99d05261e096a7418c88e282ac2c00d1
+      size: 1708
     - path: models/model.pkl
       hash: md5
-      md5: 86b5a8e4bbc08a5e96f216bb0ff79699
-      size: 383783
+      md5: 3bea679aa926abbcc6e4ecc3ecd2fddc
+      size: 385223
