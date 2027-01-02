@@ -1,0 +1,38 @@
+# Konfigurasi scraper Prometheus (LK-11).
+#
+# Target utama adalah tiap replika model-serving. Replika tidak punya nama
+# container tetap, jadi target ditemukan lewat DNS internal Docker: nama service
+# `model-serving` di-resolve ke IP semua replika (dns_sd_configs tipe A).
+# Replika yang ditambah dengan `docker compose up -d --scale model-serving=N`
+# ikut ter-scrape pada refresh DNS berikutnya.
+
+global:
+  scrape_interval: 5s        # interval default pengambilan data
+  scrape_timeout: 4s
+  evaluation_interval: 15s
+
+scrape_configs:
+  # API model MLflow (LK-10): /metrics dari docker/model-serving/serving_metrics.py
+  - job_name: model-serving
+    metrics_path: /metrics
+    scrape_interval: 5s
+    dns_sd_configs:
+      - names: ["model-serving"]
+        type: A
+        port: 8080
+        refresh_interval: 10s
+
+  # CPU dan RAM per container (termasuk tiap replika model-serving)
+  - job_name: cadvisor
+    scrape_interval: 10s
+    static_configs:
+      - targets: ["cadvisor:8080"]
+    metric_relabel_configs:
+      # simpan hanya metrik container yang dipakai dashboard
+      - source_labels: [__name__]
+        regex: "container_(cpu_usage_seconds_total|memory_working_set_bytes|spec_memory_limit_bytes|spec_cpu_quota|spec_cpu_period|last_seen)"
+        action: keep
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

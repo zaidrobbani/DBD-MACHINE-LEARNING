@@ -51,7 +51,8 @@ MLOps-DBD/
 │   │   ├── residual.py        # Wrapper model yang memprediksi selisih dari rata-rata 7 hari
 │   │   └── predict_model.py   # Forecast 7 hari ke depan dari data terbaru
 │   ├── monitoring/
-│   │   └── check_drift.py     # Putuskan retrain di luar jadwal: data drift, performance drift, umur model
+│   │   ├── check_drift.py     # Putuskan retrain di luar jadwal: data drift, performance drift, umur model
+│   │   └── serving_baseline.py # Statistik referensi untuk panel drift Grafana (LK-11)
 │   ├── serving/
 │   │   ├── app.py             # FastAPI inferensi: menarik model Production dari MLflow server
 │   │   └── bootstrap_model.py # Isi Model Registry MLflow lokal (train + promote) bila masih kosong
@@ -59,13 +60,18 @@ MLOps-DBD/
 │       └── visualize.py       # Plot forecast vs aktual periode test (dipakai train_model)
 ├── docker/
 │   ├── mlflow/Dockerfile      # Image MLflow tracking server (+ driver PostgreSQL)
+│   ├── model-serving/         # Image serving LK-10 + endpoint /metrics Prometheus (LK-11)
 │   ├── nginx/serving-lb.conf  # Load balancer round-robin ke replika model-serving (LK-10)
 │   ├── build_serving_image.sh # `mlflow models build-docker` dari model Production (LK-10)
 │   ├── load_test.sh           # Uji beban paralel ke load balancer (LK-10)
+│   ├── load_simulation.py     # Simulasi beban dengan data nyata: normal, spike, drift (LK-11)
 │   ├── mlflow_request.json    # Contoh body POST /invocations (format MLflow)
 │   └── sample_request.json    # Contoh body POST /predict
+├── monitoring/
+│   ├── prometheus/prometheus.yml        # Target scraping & interval (LK-11)
+│   └── grafana/                         # Provisioning datasource + dashboard JSON (LK-11)
 ├── Dockerfile                 # Image model (dipakai service api & model-registrar)
-├── docker-compose.yml         # Orkestrasi: postgres, mlflow-server, model-registrar, api, model-serving x3, serving-lb
+├── docker-compose.yml         # Orkestrasi: postgres, mlflow-server, model-registrar, api, model-serving x3, serving-lb, prometheus, cadvisor, grafana
 ├── requirements-serve.txt     # Dependency ramping untuk image Docker
 ├── .env.example               # Override port & kredensial Postgres untuk docker compose
 ├── dvc.yaml                   # Pipeline DVC: validate -> preprocess -> features -> train
@@ -466,6 +472,65 @@ Hasil di laptop pengembang (600 request, 30 paralel, 1 worker per replika):
 | 1 | 60.8 req/s | 600 | 0 |
 | 3 | 133.1 - 152.3 req/s | ±200 per replika | 0 |
 | 5 | 202.1 req/s | 98 - 140 per replika | 0 |
+
+## Observability: Prometheus & Grafana
+
+Replika `model-serving` dari bagian sebelumnya dipantau oleh Prometheus dan divisualisasikan di Grafana. Semua service ada di `docker-compose.yml` yang sama.
+
+```
+model-serving x3 ──/metrics──┐
+cadvisor (CPU/RAM) ──────────┼──> prometheus (:9090) ──> grafana (:3000)
+```
+
+| Service | Image | Port host | Peran |
+|---|---|---|---|
+| `model-serving` | `dbd-forecaster-serving-metrics` (`docker/model-serving/Dockerfile`) | - | Image LK-10 + `GET /metrics`. Model dan environment-nya sama persis |
+| `prometheus` | `prom/prometheus:v3.1.0` | `9090` | Scrape `/metrics` tiap replika dan cAdvisor setiap 5 detik (`monitoring/prometheus/prometheus.yml`) |
+| `cadvisor` | `gcr.io/cadvisor/cadvisor:v0.49.1` | - | CPU dan RAM per container |
+| `grafana` | `grafana/grafana:11.4.0` | `3000` | Datasource dan dashboard di-provision dari `monitoring/grafana/` |
+
+### Metrik yang dibuka model-serving
+
+| Metrik | Tipe | Isi |
+|---|---|---|
+| `dbd_http_requests_total{handler,method,status}` | counter | Jumlah request per endpoint dan status |
+| `dbd_http_request_duration_seconds{handler}` | histogram | Latensi request, diukur di dalam container |
+| `dbd_prediction_value` | histogram | Skor prediksi (rata-rata page_views 7 hari ke depan) |
+| `dbd_input_feature{feature}` | summary | Nilai 5 fitur input utama yang diterima model |
+| `dbd_baseline_feature_mean/std{feature}`, `dbd_baseline_target{stat}` | gauge | Statistik referensi 90 hari terakhir data training (`docker/model-serving/baseline.json`) |
+| `dbd_model_info`, `dbd_model_offline_metric{metric}` | gauge | Versi model dan MAE/RMSE offline dari run MLflow |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes` | counter/gauge | Bawaan `prometheus_client` |
+
+Prometheus menemukan replika lewat DNS Docker (`dns_sd_configs` nama `model-serving`), jadi replika yang ditambah dengan `--scale` ikut ter-scrape tanpa mengubah konfigurasi.
+
+### Menjalankan
+
+```bash
+./docker/build_serving_image.sh                  # sekali, image dasar LK-10
+python -m src.monitoring.serving_baseline        # opsional: hitung ulang baseline drift (MLFLOW_TRACKING_URI=http://localhost:5000)
+docker compose up -d --build
+```
+
+- Grafana: http://localhost:3000 (dashboard **DBD Forecaster: Model Serving & Drift** terbuka sebagai home; tanpa login untuk melihat, admin/admin untuk mengedit)
+- Prometheus: http://localhost:9090/targets (3 target `model-serving` dan `cadvisor` harus `UP`)
+- Cek metrik satu replika: `docker compose exec --index 1 model-serving curl -s localhost:8080/metrics | grep ^dbd_`
+
+### Dashboard
+
+| Baris | Panel |
+|---|---|
+| Operasional | Replika aktif, throughput total, latensi p95, error rate, throughput per replika (distribusi trafik), latensi p50/p95/p99, CPU dan RAM per replika |
+| Model | Rata-rata prediksi vs referensi training, heatmap distribusi skor prediksi, z-score drift per fitur (ambang ±3 sama dengan `check_drift.py`), metrik offline model |
+
+### Simulasi beban
+
+```bash
+python docker/load_simulation.py --phase normal --duration 300 --rps 40       # data nyata 90 hari terakhir
+python docker/load_simulation.py --phase spike  --duration 120 --concurrency 30
+python docker/load_simulation.py --phase drift  --duration 240 --rps 40       # page_views x3, curah hujan x2.5
+```
+
+Fase `drift` sengaja menggeser input untuk memperlihatkan reaksi panel drift; data itu bukan data produksi.
 
 ## Strategi Branching (GitHub Flow)
 
